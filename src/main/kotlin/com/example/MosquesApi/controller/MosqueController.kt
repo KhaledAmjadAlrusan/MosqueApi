@@ -125,10 +125,9 @@ class MosqueController(
     }
 
     @PostMapping("/mosques/{id}/refresh")
-    fun refresh(@PathVariable id: String): Map<String, Any> {
-        val detail = scrape.scrapeOne(id) // forces a fresh scrape + persist
-        return mapOf("refreshed" to true, "mosque" to id, "prayers_present" to (detail.prayers))
-    }
+    fun refresh(@PathVariable id: String): MosqueDetail =
+        scrape.scrapeOne(id)
+
 
     @GetMapping("/mosques/{id}/days/{date}")
     fun historical(

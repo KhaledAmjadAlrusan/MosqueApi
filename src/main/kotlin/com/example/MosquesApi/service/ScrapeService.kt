@@ -16,6 +16,7 @@ import org.springframework.web.server.ResponseStatusException
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 
 
 @Service
@@ -95,39 +96,86 @@ class ScrapeService(
     }
 
     // --- helpers ---
-
     private fun toDailyPrayers(src: Map<String, Any?>): DailyPrayers {
-        fun tp(v: Any?) = (v as? Map<*, *>)?.let {
-            TimePair(
-                athan = (it["athan"] as? String)?.let(::parseHm),
-                iqama = (it["iqama"] as? String)?.let(::parseHm)
-            )
+        fun timePair(v: Any?): TimePair? {
+            val m = v as? Map<*, *> ?: return null
+            val a = parseHmSafe(m["athan"] as? String)
+            val i = parseHmSafe(m["iqama"] as? String)
+            return if (a != null || i != null) TimePair(athan = a, iqama = i) else null
         }
-        fun st(v: Any?) = (v as? Map<*, *>)?.get("time")?.let { (it as? String)?.let(::parseHm) }
+        fun singleTime(v: Any?): LocalTime? {
+            val m = v as? Map<*, *> ?: return null
+            return parseHmSafe(m["time"] as? String)
+        }
 
-        // prefer canonical "Jumuah", but accept variants
-        val jKeys = listOf("Jumuah", "Jummah", "Juma", "Friday", "Friday Prayer")
-        val jList =
-            (jKeys.firstNotNullOfOrNull { k -> src[k] as? List<*> })?.mapNotNull { it as? Map<*, *> }?.map {
-                JumuahSlot(
-                    khutbah = (it["khutbah"] as? String)?.let(::parseHm),
-                    iqama   = (it["iqama"] as? String)?.let(::parseHm)
-                )
-            }?: emptyList()
+        // Build, then de-duplicate by (khutbah, iqama)
+        val rawJ = (src["Jumuah"] as? List<*>)?.mapNotNull { it as? Map<*, *> } ?: emptyList()
+        val seen = LinkedHashSet<Pair<LocalTime?, LocalTime?>>()
+        rawJ.forEach { m ->
+            val khutbah = parseHmSafe(m["khutbah"] as? String)
+            val iqama   = parseHmSafe(m["iqama"] as? String)
+            if (khutbah != null || iqama != null) seen += (khutbah to iqama)
+        }
+        val jumuahList = seen
+            .sortedWith(compareBy({ it.first ?: LocalTime.MAX }, { it.second ?: LocalTime.MAX }))
+            .map { JumuahSlot(khutbah = it.first, iqama = it.second) }
 
         return DailyPrayers(
-            fajr = tp(src["Fajr"]),
-            sunrise = st(src["Sunrise"]),
-            dhuhr = tp(src["Dhuhr"]),
-            asr = tp(src["Asr"]),
-            maghrib = tp(src["Maghrib"]),
-            isha = tp(src["Isha"]),
-            jumuah = jList
+            fajr = timePair(src["Fajr"]),
+            sunrise = singleTime(src["Sunrise"]),
+            dhuhr = timePair(src["Dhuhr"]),
+            asr = timePair(src["Asr"]),
+            maghrib = timePair(src["Maghrib"]),
+            isha = timePair(src["Isha"]),
+            jumuah = jumuahList
         )
     }
 
 
-    /** Accepts "HH:mm" (24h). If sources use "h:mm a", extend here. */
-    private fun parseHm(s: String): LocalTime =
-        LocalTime.parse(s.trim().replace(".", ":"))
+
+// --- helpers ---
+
+    private val TIME_TOKEN = Regex(
+        pattern = """\b(\d{1,2})([:.](\d{2}))?\s*([ap]m)?\b""",
+        options = setOf(RegexOption.IGNORE_CASE)
+    )
+
+    /** Pull the first time-like token from any messy text, e.g. "starts 01:30 pm" -> "01:30 pm" */
+    private fun extractFirstTime(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val m = TIME_TOKEN.find(raw.lowercase())
+        return m?.let {
+            val h = it.groupValues[1]
+            val mm = it.groupValues[3]
+            val ampm = it.groupValues[4]
+            when {
+                mm.isNotBlank() && ampm.isNotBlank() -> "$h:$mm $ampm"
+                mm.isNotBlank()                       -> "$h:$mm"
+                ampm.isNotBlank()                     -> "$h:00 $ampm"
+                else                                  -> "$h:00"
+            }
+        }
+    }
+
+    /** Parse 12h/24h safely; returns null if unrecognized (no exceptions). */
+    private fun parseHmSafe(raw: String?): LocalTime? {
+        val s = extractFirstTime(raw) ?: return null
+        val candidates = listOf(
+            DateTimeFormatter.ofPattern("h:mm a"),
+            DateTimeFormatter.ofPattern("hh:mm a"),
+            DateTimeFormatter.ofPattern("H:mm"),
+            DateTimeFormatter.ofPattern("HH:mm")
+        )
+        for (f in candidates) {
+            runCatching { return LocalTime.parse(s.replace("am","AM").replace("pm","PM"), f) }
+        }
+        // also accept compact "130 pm" → "1:30 pm"
+        val compact = Regex("""^(\d{1,2})(\d{2})\s*([AP]M)$""", RegexOption.IGNORE_CASE).matchEntire(s)
+        if (compact != null) {
+            val fixed = "${compact.groupValues[1]}:${compact.groupValues[2]} ${compact.groupValues[3].uppercase()}"
+            for (f in candidates.take(2)) runCatching { return LocalTime.parse(fixed, f) }
+        }
+        return null
+    }
+
 }

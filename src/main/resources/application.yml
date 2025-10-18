@@ -1,0 +1,49 @@
+server:
+  port: ${SERVER_PORT:8080}
+  error:
+    include-message: always
+    include-binding-errors: always
+
+spring:
+  datasource:
+    url: ${SPRING_DATASOURCE_URL}
+    username: ${SPRING_DATASOURCE_USERNAME}
+    password: ${SPRING_DATASOURCE_PASSWORD}
+  jpa:
+    hibernate:
+      ddl-auto: ${SPRING_JPA_HIBERNATE_DDL_AUTO:none}
+    properties:
+      hibernate:
+        jdbc.lob.non_contextual_creation: true
+  flyway:
+    enabled: true
+  cache:
+    type: redis
+  data:
+    redis:
+      host: ${SPRING_DATA_REDIS_HOST:localhost}
+      port: ${SPRING_DATA_REDIS_PORT:6379}
+  webflux:
+    base-path: /
+
+app:
+  cors-origins: ${CORS_ORIGINS:*}
+  llm:
+    enabled: true
+    model: ${OPENAI_MODEL:gpt-4o-mini}
+    cacheTtlSec: ${LLM_CACHE_TTL_SEC:21600}
+    monthlyBudgetUsd: ${LLM_BUDGET_MONTHLY_USD:10}
+    costPer1kInput: ${LLM_COST_PER_1K_INPUT:0.15}
+    costPer1kOutput: ${LLM_COST_PER_1K_OUTPUT:0.60}
+  rateLimit:
+    capacity: 60
+    refillPerMinute: 60
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  metrics:
+    tags:
+      application: mosques-api-spring

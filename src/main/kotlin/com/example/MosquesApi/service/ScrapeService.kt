@@ -2,11 +2,13 @@ package com.example.MosquesApi.service
 
 import com.example.MosquesApi.connectors.AwqatParser
 import com.example.MosquesApi.connectors.HtmlTableParser
+import com.example.MosquesApi.connectors.MacNetCentreParser
 import com.example.MosquesApi.domain.PrayerTime
 import com.example.MosquesApi.dto.*
 import com.example.MosquesApi.repo.MosqueRepository
 import com.example.MosquesApi.repo.PrayerTimeRepository
 import com.example.MosquesApi.repo.SourceRepository
+import com.example.MosquesApi.utils.PrayerAliases.canonicalizePrayersTree
 import jakarta.transaction.Transactional
 import org.springframework.http.HttpStatus
 import org.springframework.scheduling.annotation.Scheduled
@@ -17,6 +19,10 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeFormatterBuilder
+import java.util.*
+import kotlin.collections.LinkedHashMap
+import kotlin.collections.LinkedHashSet
 
 
 @Service
@@ -27,6 +33,8 @@ class ScrapeService(
     private val times: PrayerTimeRepository,
     private val llm: LlmExtractor
 ) {
+    private val log = org.slf4j.LoggerFactory.getLogger(javaClass)
+
     /** Synchronous fetch using RestClient */
     fun fetchHtml(url: String): String {
         val entity = client.get().uri(url).retrieve().toEntity(String::class.java)
@@ -47,18 +55,48 @@ class ScrapeService(
 
         // Parse
         val parsed = when (source.connector) {
-            "awqat" -> AwqatParser.parse(html)
-            else    -> HtmlTableParser.parse(html)
+            "awqat"  -> AwqatParser.parse(html)
+            "macnet" -> MacNetCentreParser.parse(html)
+            else     -> HtmlTableParser.parse(html)
         }
-        val scraped = (parsed["prayers"] as? Map<String, Any?>).orEmpty()
 
-        // Optional LLM fallback if scrape is weak
-        val useLlm = scraped.isEmpty() || scraped.size < 3
+//        val scraped = (parsed["prayers"] as? Map<String, Any?>).orEmpty()
+//
+//        // Optional LLM fallback if scrape is weak
+//        val useLlm = scraped.isEmpty() || scraped.size < 3
+//        val llmParsed = if (useLlm) llm.extractFromHtml(html) else null
+//        val llmMap = (llmParsed?.get("prayers") as? Map<String, Any?>).orEmpty()
+//
+//
+        //-------------------------------------
+
+        val scrapedRaw = (parsed["prayers"] as? Map<String, Any?>).orEmpty()
+        val scrapedCanon = canonicalizePrayersTree(scrapedRaw)
+        val scraped = filterEmptyEntries(scrapedCanon)
+
+        val useLlm = needsLlm(scraped)
+        log.info("scrapeOne id={} connector={} needsLlm={}", mosque.id, source.connector, useLlm)
+
         val llmParsed = if (useLlm) llm.extractFromHtml(html) else null
-        val llmMap = (llmParsed?.get("prayers") as? Map<String, Any?>).orEmpty()
+        val llmMapRaw = (llmParsed?.get("prayers") as? Map<String, Any?>).orEmpty()
+        val llmCanon = canonicalizePrayersTree(llmMapRaw)
+        val llmMap = filterEmptyEntries(llmCanon)
+
+// Merge: prefer scraped when it has data; otherwise take LLM
+        val merged = LinkedHashMap<String, Any?>().apply {
+            putAll(llmMap)
+            putAll(scraped) // scraped overwrites LLM only when non-empty after filter
+        }
+
+// If still missing core after merge, keep LLM result for missing keys
+        CORE_KEYS.forEach { k ->
+            if (k !in merged && k in llmMap) merged[k] = llmMap[k]
+        }
+
+        //-------------------------------------
 
         // Merge: scraped values take precedence over LLM
-        val merged: MutableMap<String, Any?> = llmMap.toMutableMap().apply { putAll(scraped) }
+//        val merged: MutableMap<String, Any?> = llmMap.toMutableMap().apply { putAll(scraped) }
 
         // Build typed DTOs
         val prayers = toDailyPrayers(merged)
@@ -135,47 +173,67 @@ class ScrapeService(
 
 // --- helpers ---
 
-    private val TIME_TOKEN = Regex(
-        pattern = """\b(\d{1,2})([:.](\d{2}))?\s*([ap]m)?\b""",
-        options = setOf(RegexOption.IGNORE_CASE)
+
+    // Strict: require minutes; keep am/pm optional
+    private val STRICT_TIME = Regex("""\b(\d{1,2})[:.](\d{2})\s*([ap]m)?\b""", RegexOption.IGNORE_CASE)
+
+    // Prebuild formatters with English locale + case-insensitive
+    private val FMT_EN = listOf(
+        DateTimeFormatterBuilder().parseCaseInsensitive().appendPattern("h:mm a").toFormatter(Locale.ENGLISH),
+        DateTimeFormatterBuilder().parseCaseInsensitive().appendPattern("hh:mm a").toFormatter(Locale.ENGLISH),
+        DateTimeFormatterBuilder().parseCaseInsensitive().appendPattern("H:mm").toFormatter(Locale.ENGLISH),
+        DateTimeFormatterBuilder().parseCaseInsensitive().appendPattern("HH:mm").toFormatter(Locale.ENGLISH)
     )
 
-    /** Pull the first time-like token from any messy text, e.g. "starts 01:30 pm" -> "01:30 pm" */
     private fun extractFirstTime(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
-        val m = TIME_TOKEN.find(raw.lowercase())
-        return m?.let {
-            val h = it.groupValues[1]
-            val mm = it.groupValues[3]
-            val ampm = it.groupValues[4]
-            when {
-                mm.isNotBlank() && ampm.isNotBlank() -> "$h:$mm $ampm"
-                mm.isNotBlank()                       -> "$h:$mm"
-                ampm.isNotBlank()                     -> "$h:00 $ampm"
-                else                                  -> "$h:00"
-            }
-        }
+        val m = STRICT_TIME.find(raw.trim()) ?: return null
+        val h = m.groupValues[1]
+        val mm = m.groupValues[2]
+        val ampm = m.groupValues[3]
+        return if (ampm.isNotBlank()) "$h:$mm ${ampm.uppercase()}" else "$h:$mm"
     }
 
-    /** Parse 12h/24h safely; returns null if unrecognized (no exceptions). */
     private fun parseHmSafe(raw: String?): LocalTime? {
         val s = extractFirstTime(raw) ?: return null
-        val candidates = listOf(
-            DateTimeFormatter.ofPattern("h:mm a"),
-            DateTimeFormatter.ofPattern("hh:mm a"),
-            DateTimeFormatter.ofPattern("H:mm"),
-            DateTimeFormatter.ofPattern("HH:mm")
-        )
-        for (f in candidates) {
-            runCatching { return LocalTime.parse(s.replace("am","AM").replace("pm","PM"), f) }
+        // normalize common weird spaces
+        val norm = s.replace('\u00A0',' ').replace('\u202F',' ')
+        for (f in FMT_EN) {
+            runCatching { return LocalTime.parse(norm, f) }
         }
-        // also accept compact "130 pm" → "1:30 pm"
-        val compact = Regex("""^(\d{1,2})(\d{2})\s*([AP]M)$""", RegexOption.IGNORE_CASE).matchEntire(s)
-        if (compact != null) {
-            val fixed = "${compact.groupValues[1]}:${compact.groupValues[2]} ${compact.groupValues[3].uppercase()}"
-            for (f in candidates.take(2)) runCatching { return LocalTime.parse(fixed, f) }
-        }
+        // optional: one-shot log to help debugging
+        log.debug("parseHmSafe: failed to parse '{}'", norm)
         return null
     }
 
+
+
+
+
+    private val CORE_KEYS = setOf("Fajr","Sunrise","Dhuhr","Asr","Maghrib","Isha")
+
+    private fun anyTimePresent(v: Any?): Boolean {
+        val m = v as? Map<*, *> ?: return false
+        return listOf("athan","iqama","time").any { (m[it] as? String)?.isNotBlank() == true }
+    }
+
+    private fun needsLlm(m: Map<String, Any?>): Boolean {
+        if (m.isEmpty()) return true
+        // Missing any core key?
+        val missingCore = CORE_KEYS.any { it !in m.keys }
+        if (missingCore) return true
+        // Core keys present but empty?
+        val emptyCore = CORE_KEYS.any { k -> !anyTimePresent(m[k]) }
+        return emptyCore
+    }
+
+    private fun filterEmptyEntries(m: Map<String, Any?>): Map<String, Any?> =
+        m.filter { (k, v) ->
+            if (k == "Jumuah") {
+                val list = v as? List<*>
+                list != null && list.any { it is Map<*, *> && anyTimePresent(it) }
+            } else {
+                anyTimePresent(v)
+            }
+        }
 }

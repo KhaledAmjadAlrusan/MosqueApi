@@ -206,11 +206,11 @@ class ScrapeService(
         return null
     }
 
+    // Make Sunrise optional by not listing it as required
+    private val REQUIRED_KEYS = setOf("Fajr","Dhuhr","Asr","Maghrib","Isha")
+    private val OPTIONAL_KEYS = setOf("Sunrise")
 
-
-
-
-    private val CORE_KEYS = setOf("Fajr","Sunrise","Dhuhr","Asr","Maghrib","Isha")
+    private val CORE_KEYS = REQUIRED_KEYS + OPTIONAL_KEYS
 
     private fun anyTimePresent(v: Any?): Boolean {
         val m = v as? Map<*, *> ?: return false
@@ -219,12 +219,10 @@ class ScrapeService(
 
     private fun needsLlm(m: Map<String, Any?>): Boolean {
         if (m.isEmpty()) return true
-        // Missing any core key?
-        val missingCore = CORE_KEYS.any { it !in m.keys }
-        if (missingCore) return true
-        // Core keys present but empty?
-        val emptyCore = CORE_KEYS.any { k -> !anyTimePresent(m[k]) }
-        return emptyCore
+        if (REQUIRED_KEYS.any { it !in m }) return true
+        if (REQUIRED_KEYS.any { k -> !anyTimePresent(m[k]) }) return true
+        // OPTIONAL_KEYS are ignored (present or empty doesn’t matter)
+        return false
     }
 
     private fun filterEmptyEntries(m: Map<String, Any?>): Map<String, Any?> =

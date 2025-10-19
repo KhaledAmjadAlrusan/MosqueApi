@@ -26,7 +26,7 @@ object AwqatParser {
             when {
                 "fajr" in key    -> mapping["Fajr"] = pack(cells.getOrNull(1), cells.getOrNull(2))
                 "sunrise" in key -> mapping["Sunrise"] = pack(time = cells.getOrNull(1))
-                "dhuhr" in key   -> mapping["Dhuhr"] = pack(cells.getOrNull(1), cells.getOrNull(2))
+                "duhr" in key   -> mapping["Dhuhr"] = pack(cells.getOrNull(1), cells.getOrNull(2))
                 "asr" in key     -> mapping["Asr"] = pack(cells.getOrNull(1), cells.getOrNull(2))
                 "maghrib" in key -> mapping["Maghrib"] = pack(cells.getOrNull(1), cells.getOrNull(2))
                 "isha" in key    -> mapping["Isha"] = pack(cells.getOrNull(1), cells.getOrNull(2))
